@@ -1,0 +1,32 @@
+version: "3.8"
+
+services:
+  backend:
+    image: voting-backend
+    container_name: voting-backend
+    ports:
+      - "8080:8080"
+    volumes:
+      # 持久化 SQLite 数据库
+      - ./data:/app/data
+    restart: unless-stopped
+    networks:
+      - voting-network
+
+  frontend:
+    image: voting-frontend
+    container_name: voting-frontend
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+    networks:
+      - voting-network
+
+networks:
+  voting-network:
+    driver: bridge
+
+volumes:
+  data:
