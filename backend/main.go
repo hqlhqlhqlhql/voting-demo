@@ -45,8 +45,11 @@ type Response struct {
 }
 
 func initDB() {
-	// 确保数据目录存在
-	dataDir := "/app/data"
+	// 数据目录：本地使用 ./data，Docker 使用 /app/data
+	dataDir := "./data"
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		dataDir = "/app/data"
+	}
 	os.MkdirAll(dataDir, 0755)
 
 	var err error

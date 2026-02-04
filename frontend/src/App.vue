@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, computed } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { pollsApi, type Poll } from './api'
 
 const polls = ref<Poll[]>([])
 const loading = ref(false)
+
+// 每个投票的显示模式：original=原顺序, ranked=排名模式
+const pollViewModes = ref<Map<number, 'original' | 'ranked'>>(new Map())
 
 // 创建投票相关
 const showCreateModal = ref(false)
@@ -134,6 +137,25 @@ function getTotalVotes(poll: Poll) {
   return poll.options.reduce((sum, opt) => sum + opt.vote_count, 0)
 }
 
+// 获取某个 poll 的显示模式
+function getPollViewMode(pollId: number): 'original' | 'ranked' {
+  return pollViewModes.value.get(pollId) || 'original'
+}
+
+// 设置某个 poll 的显示模式
+function setPollViewMode(pollId: number, mode: 'original' | 'ranked') {
+  pollViewModes.value.set(pollId, mode)
+}
+
+// 获取排序后的选项列表
+function getSortedOptions(poll: Poll) {
+  const mode = getPollViewMode(poll.id)
+  if (mode === 'ranked') {
+    return [...poll.options].sort((a, b) => b.vote_count - a.vote_count)
+  }
+  return poll.options
+}
+
 onMounted(() => {
   loadPolls()
 })
@@ -163,26 +185,42 @@ onMounted(() => {
           >
             <div class="poll-header">
               <h2 class="poll-title">{{ poll.title }}</h2>
-              <t-popconfirm content="确认删除该投票？" @confirm="deletePoll(poll.id)">
-                <t-button variant="text" theme="danger" size="small">删除</t-button>
-              </t-popconfirm>
+              <div class="header-actions">
+                <t-radio-group
+                  :value="getPollViewMode(poll.id)"
+                  @change="(value) => setPollViewMode(poll.id, value)"
+                  size="small"
+                  variant="default-filled"
+                >
+                  <t-radio-button value="original">原顺序</t-radio-button>
+                  <t-radio-button value="ranked">排名</t-radio-button>
+                </t-radio-group>
+                <t-popconfirm content="确认删除该投票？" @confirm="deletePoll(poll.id)">
+                  <t-button variant="text" theme="danger" size="small">删除</t-button>
+                </t-popconfirm>
+              </div>
             </div>
 
             <div class="poll-options">
               <div
-                v-for="option in poll.options"
+                v-for="(option, index) in getSortedOptions(poll)"
                 :key="option.id"
                 class="poll-option"
               >
                 <div class="option-header">
-                  <span class="option-content">{{ option.content }}</span>
+                  <div class="option-left">
+                    <span v-if="getPollViewMode(poll.id) === 'ranked'" class="rank-badge">
+                      {{ index + 1 }}
+                    </span>
+                    <span class="option-content">{{ option.content }}</span>
+                  </div>
                   <span class="option-votes">{{ option.vote_count }} 票</span>
                 </div>
                 <t-progress
                   :percentage="getTotalVotes(poll) > 0 ? (option.vote_count / getTotalVotes(poll) * 100) : 0"
-                  :label="false"
-                  size="small"
-                  theme="primary"
+                  :label="true"
+                  size="large"
+                  theme="plump"
                 />
               </div>
             </div>
@@ -324,11 +362,19 @@ header {
   border-bottom: 1px solid #f0f0f0;
 }
 
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  flex-shrink: 0;
+}
+
 .poll-title {
   margin: 0;
   font-size: clamp(1.1rem, 2vw, 1.3rem);
   font-weight: 600;
   color: #111;
+  flex: 1;
 }
 
 .poll-options {
@@ -352,6 +398,28 @@ header {
   justify-content: space-between;
   align-items: center;
   margin-bottom: 0.5rem;
+}
+
+.option-left {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex: 1;
+}
+
+.rank-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 8px;
+  background: #f6f343;
+  color: #7c44449d;
+  font-size: 14px;
+  font-weight: 700;
+  border-radius: 6px;
+  flex-shrink: 0;
 }
 
 .option-content {
