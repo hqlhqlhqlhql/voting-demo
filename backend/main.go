@@ -41,7 +41,8 @@ type Poll struct {
 	Title       string       `json:"title" gorm:"size:200;not null"`
 	OwnerID     uint         `json:"owner_id" gorm:"not null"`
 	Token       string       `json:"token" gorm:"uniqueIndex;size:32;not null"` // 访问令牌
-	ShowResult  bool         `json:"show_result" gorm:"default:true"` // 是否公开结果
+	ShowResult  bool         `json:"show_result" gorm:"default:true"`           // 是否公开结果
+	MaxChoices  int          `json:"max_choices" gorm:"default:1"`              // 最多可选几项，1表示单选
 	Owner       *User        `json:"owner,omitempty" gorm:"foreignKey:OwnerID"`
 	Options     []PollOption `json:"options" gorm:"foreignKey:PollID;constraint:OnDelete:CASCADE"`
 	VoteRecords []VoteRecord `json:"vote_records,omitempty" gorm:"foreignKey:PollID;constraint:OnDelete:CASCADE"`
@@ -78,12 +79,13 @@ type LoginRequest struct {
 
 type CreatePollRequest struct {
 	Title      string   `json:"title" binding:"required"`
-	Options    []string `json:"options" binding:"required,min=2,max=4"`
+	Options    []string `json:"options" binding:"required,min=2,max=10"`
 	ShowResult bool     `json:"show_result"` // 是否公开结果
+	MaxChoices int      `json:"max_choices"` // 最多可选几项，默认1
 }
 
 type VoteRequest struct {
-	OptionID uint `json:"optionId" binding:"required"`
+	OptionIDs []uint `json:"optionIds" binding:"required,min=1"`
 }
 
 // Response 统一响应格式
@@ -375,12 +377,22 @@ func getCurrentUser(c *gin.Context) {
 
 // ============= 投票相关 =============
 
-// getMyPolls 获取我的投票列表
+// getMyPolls 获取我的投票列表（管理员可看所有）
 func getMyPolls(c *gin.Context) {
 	userID := c.GetUint("user_id")
+	role := c.GetString("role")
 
 	var polls []Poll
-	if err := db.Where("owner_id = ?", userID).Preload("Options").Find(&polls).Error; err != nil {
+	var err error
+
+	// 管理员获取所有投票，普通用户只获取自己的
+	if role == "admin" {
+		err = db.Preload("Owner").Preload("Options").Find(&polls).Error
+	} else {
+		err = db.Where("owner_id = ?", userID).Preload("Options").Find(&polls).Error
+	}
+
+	if err != nil {
 		c.JSON(500, Response{Code: 500, Message: "获取投票列表失败"})
 		return
 	}
@@ -444,6 +456,15 @@ func createPoll(c *gin.Context) {
 
 	userID := c.GetUint("user_id")
 
+	// 验证 max_choices
+	maxChoices := req.MaxChoices
+	if maxChoices <= 0 {
+		maxChoices = 1 // 默认单选
+	}
+	if maxChoices > len(req.Options) {
+		maxChoices = len(req.Options) // 不能超过选项数量
+	}
+
 	// 生成唯一 Token
 	token := generateToken()
 	for db.Where("token = ?", token).First(&Poll{}).Error == nil {
@@ -455,6 +476,7 @@ func createPoll(c *gin.Context) {
 		OwnerID:    userID,
 		Token:      token,
 		ShowResult: req.ShowResult,
+		MaxChoices: maxChoices,
 	}
 
 	// 创建选项
@@ -486,15 +508,8 @@ func vote(c *gin.Context) {
 
 	// 检查投票是否存在
 	var poll Poll
-	if err := db.First(&poll, id).Error; err != nil {
+	if err := db.Preload("Options").First(&poll, id).Error; err != nil {
 		c.JSON(404, Response{Code: 404, Message: "投票不存在"})
-		return
-	}
-
-	// 检查是否已投过票
-	var existingRecord VoteRecord
-	if err := db.Where("poll_id = ? AND user_id = ?", id, userID).First(&existingRecord).Error; err == nil {
-		c.JSON(400, Response{Code: 400, Message: "您已经投过票了"})
 		return
 	}
 
@@ -504,39 +519,90 @@ func vote(c *gin.Context) {
 		return
 	}
 
-	// 检查选项是否存在
-	var option PollOption
-	if err := db.Where("poll_id = ? AND id = ?", id, req.OptionID).First(&option).Error; err != nil {
-		c.JSON(404, Response{Code: 404, Message: "选项不存在"})
+	// 检查选项数量是否超过限制
+	if len(req.OptionIDs) > poll.MaxChoices {
+		c.JSON(400, Response{Code: 400, Message: fmt.Sprintf("最多只能选择 %d 项", poll.MaxChoices)})
+		return
+	}
+
+	// 检查是否有重复的选项
+	uniqueOptionIDs := make(map[uint]bool)
+	for _, optID := range req.OptionIDs {
+		if uniqueOptionIDs[optID] {
+			c.JSON(400, Response{Code: 400, Message: "不能重复选择同一个选项"})
+			return
+		}
+		uniqueOptionIDs[optID] = true
+	}
+
+	// 检查选项是否都存在
+	for _, optID := range req.OptionIDs {
+		var option PollOption
+		if err := db.Where("poll_id = ? AND id = ?", id, optID).First(&option).Error; err != nil {
+			c.JSON(404, Response{Code: 404, Message: fmt.Sprintf("选项 %d 不存在", optID)})
+			return
+		}
+	}
+
+	// 检查用户已经投了几票
+	var existingRecords []VoteRecord
+	db.Where("poll_id = ? AND user_id = ?", id, userID).Find(&existingRecords)
+	votedCount := len(existingRecords)
+
+	// 如果是单选且已投过票，返回错误
+	if poll.MaxChoices == 1 && votedCount > 0 {
+		c.JSON(400, Response{Code: 400, Message: "您已经投过票了"})
+		return
+	}
+
+	// 如果是多选，检查是否超过限制
+	if poll.MaxChoices > 1 && votedCount >= poll.MaxChoices {
+		c.JSON(400, Response{Code: 400, Message: fmt.Sprintf("您已经投了 %d 票，最多只能投 %d 票", votedCount, poll.MaxChoices)})
 		return
 	}
 
 	// 开始事务
 	tx := db.Begin()
 
-	// 增加票数
-	if err := tx.Model(&option).Update("vote_count", option.VoteCount+1).Error; err != nil {
-		tx.Rollback()
-		c.JSON(500, Response{Code: 500, Message: "投票失败"})
-		return
-	}
+	// 增加票数并记录投票
+	for _, optID := range req.OptionIDs {
+		// 检查是否已经投过这个选项
+		var alreadyVoted bool
+		for _, record := range existingRecords {
+			if record.OptionID == optID {
+				alreadyVoted = true
+				break
+			}
+		}
 
-	// 记录投票
-	record := VoteRecord{
-		PollID:   poll.ID,
-		OptionID: req.OptionID,
-		UserID:   userID,
-	}
-	if err := tx.Create(&record).Error; err != nil {
-		tx.Rollback()
-		c.JSON(500, Response{Code: 500, Message: "记录投票失败"})
-		return
+		if alreadyVoted {
+			continue // 跳过已投的选项
+		}
+
+		// 增加票数
+		if err := tx.Model(&PollOption{}).Where("id = ?", optID).Update("vote_count", gorm.Expr("vote_count + 1")).Error; err != nil {
+			tx.Rollback()
+			c.JSON(500, Response{Code: 500, Message: "投票失败"})
+			return
+		}
+
+		// 记录投票
+		record := VoteRecord{
+			PollID:   poll.ID,
+			OptionID: optID,
+			UserID:   userID,
+		}
+		if err := tx.Create(&record).Error; err != nil {
+			tx.Rollback()
+			c.JSON(500, Response{Code: 500, Message: "记录投票失败"})
+			return
+		}
 	}
 
 	tx.Commit()
 
 	// 返回更新后的投票详情
-	db.Preload("Options").First(&poll, id)
+	db.Preload("Options").Preload("Owner").First(&poll, id)
 	c.JSON(200, Response{Code: 0, Message: "投票成功", Data: poll})
 }
 
